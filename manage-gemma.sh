@@ -1,40 +1,68 @@
 #!/bin/bash
-
-IMAGE_NAME="gemma-factual-server"
-CONTAINER_NAME="gemma-ai"
+IMAGE_NAME="ai-factual-server"
+BACKEND_NAME="qwen-backend"
+WEBUI_NAME="open-webui"
+NETWORK_NAME="ai-net"
+MODEL_FILE="Qwen3-14B-Q6_K.gguf"
 
 build() {
     echo "Building Podman image..."
-    podman build -t $IMAGE_NAME .
+    podman build -t "$IMAGE_NAME" .
 }
 
 run() {
-    echo "Launching isolated container..."
-    mkdir -p ~/models
-
+    echo "Creating Podman AI Network..."
+    podman network create "$NETWORK_NAME" 2>/dev/null || true
+    
+    echo "1. Launching Qwen Backend (llama.cpp ROCm)..."
     podman run -dt \
-        --name $CONTAINER_NAME \
+        --replace \
+        --name "$BACKEND_NAME" \
+        --network "$NETWORK_NAME" \
+        --restart always \
         --device /dev/kfd:/dev/kfd \
         --device /dev/dri:/dev/dri \
-        --group-add video \
         --group-add render \
-        --cap-add=SYS_PTRACE \
-        --security-opt seccomp=unconfined \
-        --security-opt label=disable \
-        --memory 24g \
-        --memory-swap 24g \
-        -v ~/models:/models:Z \
-        -p 8080:8080 \
+        --group-add video \
+        --ipc host \
+        -v ~/models:/models:z \
         -e HSA_OVERRIDE_GFX_VERSION=10.3.0 \
-        -e OMP_NUM_THREADS=8 \
-        $IMAGE_NAME
-    echo "Server is running on port 8080."
+        "$IMAGE_NAME" \
+        -m "/models/$MODEL_FILE" \
+        --port 8080 \
+        --host 0.0.0.0 \
+        --n-gpu-layers 99 \
+        -b 2048 \
+        -ub 512 \
+        --ctx-size 16384 \
+        --cache-type-k f16 \
+        --cache-type-v f16
+    
+    echo "2. Launching Open WebUI..."
+    podman run -dt \
+        --replace \
+        --name "$WEBUI_NAME" \
+        --network "$NETWORK_NAME" \
+        -p 8080:8080 \
+        --restart always \
+        -e OPENAI_API_BASE_URL="http://${BACKEND_NAME}:8080/v1" \
+        -e ENABLE_OPENAI_API=true \
+        -e ENABLE_MODEL_FILTER=false \
+        -e MODEL_FILTER_ENABLED=false \
+        -e ANONYMOUS_TELEMETRY=false \
+        -e DO_NOT_TRACK=true \
+        -v open-webui:/app/backend/data \
+        ghcr.io/open-webui/open-webui:main
+    
+    echo "Stack started successfully!"
+    echo "Open WebUI available at: http://localhost:8080"
 }
 
 stop() {
-    echo "Stopping and removing container..."
-    podman stop $CONTAINER_NAME
-    podman rm $CONTAINER_NAME
+    echo "Stopping and removing AI stack containers..."
+    podman stop "$BACKEND_NAME" "$WEBUI_NAME" 2>/dev/null || true
+    podman rm "$BACKEND_NAME" "$WEBUI_NAME" 2>/dev/null || true
+    echo "Stack stopped."
 }
 
 case "$1" in
